@@ -318,6 +318,9 @@ function startAdapter(options) {
     return adapter;
 }
 
+const RECONNECT_BASE_DELAY_MS = 5000;
+const RECONNECT_MAX_DELAY_MS = 60000;
+
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 class WifiLight {
     constructor(config) {
@@ -327,6 +330,8 @@ class WifiLight {
         this.zone = undefined;
         this.config = config;
         this.isOnline = false;
+        this.isClosing = false;
+        this.reconnectAttempts = 0;
         this.cmds = commands[config.type];
         this.prgTimer = new Timer();
     }
@@ -407,7 +412,8 @@ class WifiLight {
         let co;
         switch (stateName) {
             case usedStateNames.transition.n:
-                this.dev.setraw(usedStateNames.transition.n, val);
+                this.dev.set(usedStateNames.transition.n, val);
+                this.dev.update();
                 break;
             case 'onTime':
                 this.onTime(channel, val);
@@ -567,9 +573,9 @@ class WifiLight {
 
         function doIt() {
             if (self.queue.length > 0) {
-                this.doItTimeout && clearTimeout(this.doItTimeout);
-                this.doItTimeout = setTimeout(() => {
-                    this.doItTimeout = null;
+                self.doItTimeout && clearTimeout(self.doItTimeout);
+                self.doItTimeout = setTimeout(() => {
+                    self.doItTimeout = null;
                     doIt();
                 }, self.queue.length * 2);
                 return;
@@ -604,7 +610,27 @@ class WifiLight {
         }
     }
 
+    getNextReconnectDelay() {
+        const delay = Math.min(RECONNECT_BASE_DELAY_MS * 2 ** this.reconnectAttempts, RECONNECT_MAX_DELAY_MS);
+        this.reconnectAttempts++;
+        return delay;
+    }
+
+    scheduleReconnect(reason) {
+        const delay = this.getNextReconnectDelay();
+        const msg = `[${this.config.ip}] ${reason} - reconnecting in ${delay / 1000} sec...`;
+        if (this.reconnectAttempts === 1) {
+            adapter.log.warn(msg);
+        } else {
+            adapter.log.debug(msg);
+        }
+        this.reconnect(delay);
+    }
+
     reconnect(cb, timeout) {
+        if (this.isClosing) {
+            return;
+        }
         if (cb && typeof cb !== 'function') {
             timeout = cb;
             cb = undefined;
@@ -612,15 +638,15 @@ class WifiLight {
 
         this.destroyClient();
 
-        this.reconnectTimeout =
-            this.reconnectTimeout ||
-            setTimeout(
-                () => {
-                    this.reconnectTimeout = null;
+        this.reconnectTimeout = setTimeout(
+            () => {
+                this.reconnectTimeout = null;
+                if (!this.isClosing) {
                     this.start(cb);
-                },
-                timeout === undefined ? 5000 : timeout,
-            );
+                }
+            },
+            timeout === undefined ? RECONNECT_BASE_DELAY_MS : timeout,
+        );
     }
 
     _write(data, cb) {
@@ -632,38 +658,44 @@ class WifiLight {
     }
 
     start(cb) {
+        if (this.isClosing) {
+            return;
+        }
         this.destroyClient();
         if (debug) {
             this.ts = Date.now();
         }
-        this.client = new net.Socket();
-        this.client.on('data', data => this.onData(data));
-        this.client.on('close', hasError => {
+        const client = new net.Socket();
+        this.client = client;
+        client.on('data', data => this.onData(data));
+        client.on('close', hasError => {
+            if (this.client !== client) {
+                return;
+            }
             this.setOnline(false);
             const ts = debug ? `(${Math.round((Date.now() - this.ts) / 1000)} sec) ` : '';
             this.log(`onClose ${ts}hasError=${hasError} client=${this.config.ip}:${this.config.port}`);
+            if (!this.isClosing && !this.USE_SOCKET_ONCE) {
+                this.scheduleReconnect('connection closed unexpectedly');
+            }
         });
-        this.client.on('error', error => {
-            switch (error.code) {
-                case 'ECONNRESET':
-                case 'ETIMEDOUT':
-                case 'EHOSTUNREACH':
-                case 'EPIPE':
-                    adapter.log.warn(
-                        `[${this.config.ip}] onError: ${error.code} ${error.message} - reconnecting in 5 sec...`,
-                    );
-                    this.reconnect(5000);
-                    break;
-                default:
-                    adapter.log.error(
-                        `[${this.config.ip}] onError: ${error.code} ${error.message} - will not be reconnected`,
-                    );
-                    break;
+        client.on('error', error => {
+            if (this.client !== client) {
+                return;
             }
             this.setOnline(false);
+            if (!this.isClosing && !this.USE_SOCKET_ONCE) {
+                this.scheduleReconnect(`onError: ${error.code} ${error.message}`);
+            } else {
+                adapter.log.error(`[${this.config.ip}] onError: ${error.code} ${error.message}`);
+            }
         });
 
-        this.client.connect(this.config.port, this.config.ip, () => {
+        client.connect(this.config.port, this.config.ip, () => {
+            if (this.client !== client) {
+                return;
+            }
+            this.reconnectAttempts = 0;
             this.log(`${this.config.ip} connected`);
             this.setOnline(true);
             this.runUpdateTimer();
@@ -710,8 +742,9 @@ class WifiLight {
         this.prgTimer.clear();
 
         if (this.client) {
-            this.client.destroy();
+            const client = this.client;
             this.client = null;
+            client.destroy();
         }
     }
 
@@ -745,6 +778,7 @@ class WifiLight {
     }
 
     close() {
+        this.isClosing = true;
         this.clearQueue();
         this.destroyClient();
     }
@@ -1027,6 +1061,9 @@ class WifiLight {
 
         while (this.dataBuffer.pos >= this.cmds.responseLen || this.dataBuffer.pos >= this.cmds.responseLen2) {
             const [lengthRead, states] = this.cmds.decodeResponse(this.dataBuffer);
+            if (lengthRead > this.dataBuffer.pos) {
+                break;
+            }
             this.log(`onData: raw: ${arrayToHex(this.dataBuffer, lengthRead)}`);
             this.dataBuffer.copyWithin(0, lengthRead, this.dataBuffer.pos);
             this.dataBuffer.pos -= lengthRead;
@@ -1043,7 +1080,9 @@ class WifiLight {
                 this.dev.set(usedStateNames.progNo.n, this.states.progNo);
                 this.dev.set(usedStateNames.progOn.n, this.states.progOn);
                 this.dev.set(usedStateNames.progSpeed.n, this.states.progSpeed);
-                this.dev.set(usedStateNames.white.n, this.states.white);
+                if (this.states.white !== undefined) {
+                    this.dev.set(usedStateNames.white.n, this.states.white);
+                }
 
                 let rgb = `#${this.states.red.toString(16).padStart(2, '0')}${this.states.green.toString(16).padStart(2, '0')}${this.states.blue.toString(16).padStart(2, '0')}`;
                 if (this.states.white !== undefined) {
