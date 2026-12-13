@@ -578,6 +578,10 @@ class WifiLight {
     }
 
     stopRunningProgram() {
+        if (this.doItTimeout) {
+            clearTimeout(this.doItTimeout);
+            this.doItTimeout = null;
+        }
         this.prgTimer.clear();
         this.refreshPaused = 0;
         this.clearQueue();
@@ -588,6 +592,10 @@ class WifiLight {
         // eslint-disable-next-line @typescript-eslint/no-this-alias
         const self = this;
         const lastCo = { red: self.states.red, green: self.states.green, blue: self.states.blue };
+        if (this.doItTimeout) {
+            clearTimeout(this.doItTimeout);
+            this.doItTimeout = null;
+        }
         this.prgTimer.clear();
         self.clearQueue();
 
@@ -687,7 +695,12 @@ class WifiLight {
         }
         const client = new net.Socket();
         this.client = client;
-        client.on('data', data => this.onData(data));
+        client.on('data', data => {
+            if (this.client !== client || this.isClosing) {
+                return;
+            }
+            this.onData(data);
+        });
         client.on('close', hasError => {
             if (this.client !== client) {
                 return;
