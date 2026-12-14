@@ -536,7 +536,7 @@ class WifiLight {
                     return;
                 }
                 if (colors.p) {
-                    setTimeout(this.runJsonProgram.bind(this), 10, channel, colors.p);
+                    this.prgTimer.set(() => this.runJsonProgram(channel, colors.p), 10);
                     return;
                 }
                 if (colors.h) {
